@@ -1,38 +1,45 @@
-import { useState, useEffect } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { ref, onValue, push, set } from 'firebase/database'
-import { db } from '../lib/firebase'
+import { useState, useEffect, useCallback } from 'react'
+import { Link } from 'react-router-dom'
+import { supabase } from '../lib/supabase'
 import Modal from '../components/shared/Modal'
 import StatusBadge from '../components/shared/StatusBadge'
 
 export default function Dashboard() {
-  const [matches, setMatches] = useState({})
-  const [teams, setTeams] = useState({})
+  const [matches, setMatches] = useState([])
+  const [teams, setTeams] = useState([])
   const [showModal, setShowModal] = useState(false)
   const [homeTeamId, setHomeTeamId] = useState('')
   const [awayTeamId, setAwayTeamId] = useState('')
   const [matchDate, setMatchDate] = useState('')
-  const navigate = useNavigate()
 
-  useEffect(() => {
-    const unsub1 = onValue(ref(db, 'matches'), (s) => setMatches(s.val() ?? {}))
-    const unsub2 = onValue(ref(db, 'teams'), (s) => setTeams(s.val() ?? {}))
-    return () => { unsub1(); unsub2() }
+  const fetchAll = useCallback(async () => {
+    const [{ data: matchData }, { data: teamData }] = await Promise.all([
+      supabase.from('matches').select('*, home_team:teams!home_team_id(*), away_team:teams!away_team_id(*)').order('created_at', { ascending: false }),
+      supabase.from('teams').select('*').order('created_at'),
+    ])
+    if (matchData) setMatches(matchData)
+    if (teamData) setTeams(teamData)
   }, [])
 
-  const teamList = Object.entries(teams)
+  useEffect(() => {
+    fetchAll()
+    const channel = supabase.channel('dashboard-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'matches' }, fetchAll)
+      .subscribe()
+    return () => supabase.removeChannel(channel)
+  }, [fetchAll])
 
-  function handleCreateMatch() {
+  async function handleCreateMatch() {
     if (!homeTeamId || !awayTeamId || homeTeamId === awayTeamId) return
-    const newRef = push(ref(db, 'matches'))
-    set(newRef, {
+    await supabase.from('matches').insert({
       status: 'upcoming',
-      homeTeamId,
-      awayTeamId,
+      home_team_id: homeTeamId,
+      away_team_id: awayTeamId,
       clock: 0,
-      matchDate: matchDate || null,
-      score: { home: 0, away: 0 },
-      showRatingsPanel: false,
+      score_home: 0,
+      score_away: 0,
+      match_date: matchDate || null,
+      show_ratings_panel: false,
     })
     setShowModal(false)
     setHomeTeamId('')
@@ -40,23 +47,16 @@ export default function Dashboard() {
     setMatchDate('')
   }
 
-  const matchEntries = Object.entries(matches)
-  const live = matchEntries.filter(([, m]) => m.status === 'live')
-  const upcoming = matchEntries.filter(([, m]) => m.status === 'upcoming')
-  const finished = matchEntries.filter(([, m]) => m.status === 'finished')
+  const live = matches.filter(m => m.status === 'live')
+  const upcoming = matches.filter(m => m.status === 'upcoming')
+  const finished = matches.filter(m => m.status === 'finished')
 
   return (
     <div className="min-h-screen bg-[#0D0D0D] text-white">
-      {/* Header */}
       <header className="flex items-center justify-between border-b border-[#2A2A2A] px-6 py-4">
-        <h1 className="text-2xl font-extrabold tracking-tight text-[#D4FF00]">
-          PBL Live
-        </h1>
+        <h1 className="text-2xl font-extrabold tracking-tight text-[#D4FF00]">PBL Live</h1>
         <div className="flex items-center gap-4">
-          <Link
-            to="/setup"
-            className="text-sm text-gray-400 hover:text-white transition-colors"
-          >
+          <Link to="/setup" className="text-sm text-gray-400 hover:text-white transition-colors">
             Manage Teams
           </Link>
           <button
@@ -69,16 +69,10 @@ export default function Dashboard() {
       </header>
 
       <main className="mx-auto max-w-5xl px-6 py-8 space-y-8">
-        {live.length > 0 && (
-          <Section title="🔴 LIVE" matches={live} teams={teams} />
-        )}
-        {upcoming.length > 0 && (
-          <Section title="Upcoming" matches={upcoming} teams={teams} />
-        )}
-        {finished.length > 0 && (
-          <Section title="Finished" matches={finished} teams={teams} />
-        )}
-        {matchEntries.length === 0 && (
+        {live.length > 0 && <Section title="🔴 LIVE" matches={live} />}
+        {upcoming.length > 0 && <Section title="Upcoming" matches={upcoming} />}
+        {finished.length > 0 && <Section title="Finished" matches={finished} />}
+        {matches.length === 0 && (
           <div className="text-center py-24 text-gray-600">
             <p className="text-4xl mb-3">⚽</p>
             <p className="text-lg">No matches yet. Create one to get started.</p>
@@ -86,7 +80,6 @@ export default function Dashboard() {
         )}
       </main>
 
-      {/* New Match Modal */}
       {showModal && (
         <Modal title="New Match" onClose={() => setShowModal(false)}>
           <div className="space-y-4">
@@ -94,26 +87,22 @@ export default function Dashboard() {
               <label className="block text-xs text-gray-400 mb-1">Home Team</label>
               <select
                 value={homeTeamId}
-                onChange={(e) => setHomeTeamId(e.target.value)}
+                onChange={e => setHomeTeamId(e.target.value)}
                 className="w-full rounded-lg bg-[#0D0D0D] border border-[#2A2A2A] text-white px-3 py-2 text-sm"
               >
                 <option value="">Select team…</option>
-                {teamList.map(([id, t]) => (
-                  <option key={id} value={id}>{t.name}</option>
-                ))}
+                {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
             </div>
             <div>
               <label className="block text-xs text-gray-400 mb-1">Away Team</label>
               <select
                 value={awayTeamId}
-                onChange={(e) => setAwayTeamId(e.target.value)}
+                onChange={e => setAwayTeamId(e.target.value)}
                 className="w-full rounded-lg bg-[#0D0D0D] border border-[#2A2A2A] text-white px-3 py-2 text-sm"
               >
                 <option value="">Select team…</option>
-                {teamList.map(([id, t]) => (
-                  <option key={id} value={id}>{t.name}</option>
-                ))}
+                {teams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
               </select>
             </div>
             <div>
@@ -121,7 +110,7 @@ export default function Dashboard() {
               <input
                 type="datetime-local"
                 value={matchDate}
-                onChange={(e) => setMatchDate(e.target.value)}
+                onChange={e => setMatchDate(e.target.value)}
                 className="w-full rounded-lg bg-[#0D0D0D] border border-[#2A2A2A] text-white px-3 py-2 text-sm"
               />
             </div>
@@ -150,66 +139,55 @@ export default function Dashboard() {
   )
 }
 
-function Section({ title, matches, teams }) {
+function Section({ title, matches }) {
   return (
     <section>
-      <h2 className="mb-4 text-sm font-bold uppercase tracking-widest text-gray-500">
-        {title}
-      </h2>
+      <h2 className="mb-4 text-sm font-bold uppercase tracking-widest text-gray-500">{title}</h2>
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-        {matches.map(([id, m]) => (
-          <MatchCard key={id} matchId={id} match={m} teams={teams} />
-        ))}
+        {matches.map(m => <MatchCard key={m.id} match={m} />)}
       </div>
     </section>
   )
 }
 
-function MatchCard({ matchId, match, teams }) {
-  const home = teams[match.homeTeamId] ?? { name: '?', color: '#555' }
-  const away = teams[match.awayTeamId] ?? { name: '?', color: '#555' }
+function MatchCard({ match }) {
+  const home = match.home_team ?? { name: '?', color: '#555' }
+  const away = match.away_team ?? { name: '?', color: '#555' }
   const isLive = match.status === 'live'
 
   return (
     <div className="rounded-xl border border-[#2A2A2A] bg-[#1A1A1A] p-5 flex flex-col gap-4">
-      {/* Teams row */}
       <div className="flex items-center justify-between">
         <TeamName team={home} />
         <div className="text-center">
           <div className="text-2xl font-extrabold text-white tabular-nums">
-            {match.score?.home ?? 0} — {match.score?.away ?? 0}
+            {match.score_home ?? 0} — {match.score_away ?? 0}
           </div>
           {isLive && (
             <div className="flex items-center justify-center gap-1 mt-1">
-              <span
-                className="h-2 w-2 rounded-full bg-[#FF3B3B] animate-pulse-live inline-block"
-              />
+              <span className="h-2 w-2 rounded-full bg-[#FF3B3B] animate-pulse-live inline-block" />
               <span className="text-xs font-bold text-[#FF3B3B]">LIVE</span>
             </div>
           )}
         </div>
         <TeamName team={away} right />
       </div>
-
-      {/* Date */}
-      {match.matchDate && (
+      {match.match_date && (
         <p className="text-xs text-gray-500 text-center">
-          {new Date(match.matchDate).toLocaleString()}
+          {new Date(match.match_date).toLocaleString()}
         </p>
       )}
-
-      {/* Status + actions */}
       <div className="flex items-center justify-between">
         <StatusBadge status={match.status} />
         <div className="flex gap-2">
           <a
-            href={`/admin?matchId=${matchId}`}
+            href={`/admin?matchId=${match.id}`}
             className="rounded bg-[#2A2A2A] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#333] transition-colors"
           >
             Admin
           </a>
           <a
-            href={`/overlay?matchId=${matchId}`}
+            href={`/overlay?matchId=${match.id}`}
             target="_blank"
             rel="noopener noreferrer"
             className="rounded bg-[#2A2A2A] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#333] transition-colors"
@@ -225,13 +203,8 @@ function MatchCard({ matchId, match, teams }) {
 function TeamName({ team, right }) {
   return (
     <div className={`flex items-center gap-2 ${right ? 'flex-row-reverse' : ''}`}>
-      <span
-        className="h-3 w-3 rounded-sm flex-shrink-0"
-        style={{ backgroundColor: team.color }}
-      />
-      <span className="text-sm font-semibold text-white max-w-[80px] truncate">
-        {team.name}
-      </span>
+      <span className="h-3 w-3 rounded-sm flex-shrink-0" style={{ backgroundColor: team.color }} />
+      <span className="text-sm font-semibold text-white max-w-[80px] truncate">{team.name}</span>
     </div>
   )
 }
